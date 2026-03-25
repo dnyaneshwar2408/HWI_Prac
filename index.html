@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Live AI Rep Counter</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
+    <style>
+        body { font-family: sans-serif; text-align: center; background: #121212; color: white; margin: 0; padding: 10px;}
+        
+        /* Container scales to fit mobile or desktop */
+        .container { 
+            position: relative; 
+            width: 100%; 
+            max-width: 600px; 
+            margin: 10px auto; 
+            background: #000; 
+            border: 2px solid #333; 
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        
+        /* Video and Canvas sit exactly on top of each other */
+        /* scaleX(-1) mirrors the camera so it acts like a mirror */
+        video, canvas { 
+            width: 100%; 
+            height: auto; 
+            display: block;
+            transform: scaleX(-1); 
+        }
+        
+        canvas { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            touch-action: none; 
+            cursor: ns-resize; 
+        } 
+        
+        .stats { margin-top: 15px; font-size: 1.2rem; display: flex; justify-content: space-around; flex-wrap: wrap;}
+        .stat-box { background: #222; padding: 10px; border-radius: 8px; min-width: 100px; margin: 5px; }
+        .controls { display: flex; gap: 10px; justify-content: center; margin-top: 15px; }
+        .btn { padding: 15px 25px; border: none; font-weight: bold; cursor: pointer; border-radius: 5px; font-size: 1.1rem; flex: 1; max-width: 200px;}
+        
+        #startCamBtn { background: #0088ff; color: white; }
+        #startTrackBtn { background: #00ff88; color: black; }
+        #stopBtn { background: #ff4444; color: white; }
+        .btn:disabled { background: #555 !important; color: #888 !important; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+
+    <h2>Live Gym Tracker</h2>
+    
+    <div class="controls">
+        <button id="startCamBtn" class="btn">1. Open Camera</button>
+        <button id="startTrackBtn" class="btn" disabled>2. Start Workout</button>
+        <button id="stopBtn" class="btn" disabled>Stop</button>
+    </div>
+    
+    <p style="color: #aaa; font-size: 0.9rem; margin: 10px 0;">Open camera, drag the Red (Top) and Blue (Bottom) lines, then Start.</p>
+
+    <div class="container" id="mediaContainer">
+        <video id="video" playsinline webkit-playsinline muted autoplay></video>
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="stats">
+        <div class="stat-box" style="color: #00ff88;">
+            <div>Perfect Reps</div>
+            <div id="repCount" style="font-size: 2rem; font-weight: bold;">0</div>
+        </div>
+        <div class="stat-box" style="color: #ff4444;">
+            <div>Missed Bottom</div>
+            <div id="failBottom" style="font-size: 1.5rem;">0</div>
+        </div>
+        <div class="stat-box" style="color: #ffaa00;">
+            <div>Missed Top</div>
+            <div id="failTop" style="font-size: 1.5rem;">0</div>
+        </div>
+    </div>
+
+<script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    
+    const startCamBtn = document.getElementById('startCamBtn');
+    const startTrackBtn = document.getElementById('startTrackBtn');
+    const stopBtn = document.getElementById('stopBtn');
+
+    let detector;
+    let lineA = 100; // Top
+    let lineB = 300; // Bottom
+    let state = 0; 
+    let reps = 0, failBottom = 0, failTop = 0;
+    
+    let isProcessing = false;
+    let isSetupMode = false;
+    let cameraStream = null;
+
+    // Dragging state
+    let draggingLine = null; 
+    const HIT_ZONE = 40; // Wider hit zone for clumsy thumbs on mobile
+
+    // 1. Load Model
+    async function initModel() {
+        const detectorConfig = { modelType: poseDetection.movenet.modelType.LIGHTNING };
+        detector = await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet, detectorConfig);
+        console.log("Edge Model Ready");
+    }
+
+    // 2. Start Camera
+    startCamBtn.addEventListener('click', async () => {
+        try {
+            // Request camera (prefer front-facing for workouts)
+            cameraStream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+                audio: false
+            });
+            
+            video.srcObject = cameraStream;
+            
+            video.onloadedmetadata = () => {
+                // Set internal canvas resolution to match actual video feed
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                
+                // Initial line positions
+                lineA = canvas.height * 0.3; 
+                lineB = canvas.height * 0.7;
+                
+                isSetupMode = true;
+                startCamBtn.disabled = true;
+                startTrackBtn.disabled = false;
+                
+                // Start drawing the live feed + setup lines
+                drawSetupLoop(); 
+            };
+        } catch (err) {
+            alert("Camera access denied or unavailable.");
+            console.error(err);
+        }
+    });
+
+    // --- DRAG LOGIC (Responsive for Mobile & Desktop) ---
+    function getPointerY(e) {
+        const rect = canvas.getBoundingClientRect();
+        // Calculate the ratio between actual canvas pixels and CSS display pixels
+        const scaleY = canvas.height / rect.height; 
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        return (clientY - rect.top) * scaleY;
+    }
+
+    function handleDragStart(e) {
+        if (!isSetupMode) return;
+        e.preventDefault(); 
+        const y = getPointerY(e);
+        if (Math.abs(y - lineA) < HIT_ZONE) draggingLine = 'A';
+        else if (Math.abs(y - lineB) < HIT_ZONE) draggingLine = 'B';
+    }
+
+    function handleDragMove(e) {
+        if (!isSetupMode || !draggingLine) return;
+        e.preventDefault();
+        const y = getPointerY(e);
+        
+        if (draggingLine === 'A') {
+            lineA = Math.max(0, Math.min(y, lineB - 30)); 
+        } else if (draggingLine === 'B') {
+            lineB = Math.max(lineA + 30, Math.min(y, canvas.height)); 
+        }
+    }
+
+    function handleDragEnd() { draggingLine = null; }
+
+    canvas.addEventListener('mousedown', handleDragStart);
+    canvas.addEventListener('mousemove', handleDragMove);
+    window.addEventListener('mouseup', handleDragEnd);
+    
+    canvas.addEventListener('touchstart', handleDragStart, {passive: false});
+    canvas.addEventListener('touchmove', handleDragMove, {passive: false});
+    window.addEventListener('touchend', handleDragEnd);
+
+    // --- DRAWING ---
+    function drawLines() {
+        ctx.lineWidth = 5;
+        // Top Line
+        ctx.strokeStyle = 'red';
+        ctx.beginPath(); ctx.moveTo(0, lineA); ctx.lineTo(canvas.width, lineA); ctx.stroke();
+        
+        // Bottom Line
+        ctx.strokeStyle = '#00aaff'; 
+        ctx.beginPath(); ctx.moveTo(0, lineB); ctx.lineTo(canvas.width, lineB); ctx.stroke();
+    }
+
+    // Loop just for rendering the camera and lines before tracking starts
+    function drawSetupLoop() {
+        if (!isSetupMode) return;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawLines();
+        requestAnimationFrame(drawSetupLoop);
+    }
+
+    // --- TRACKING & AUDIO ---
+    function speak(text) {
+        if ('speechSynthesis' in window) {
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.rate = 1.1;
+            utterance.pitch = 1;
+            window.speechSynthesis.speak(utterance);
+        }
+    }
+
+    startTrackBtn.addEventListener('click', () => {
+        // Unlock Audio Context immediately on click!
+        speak("Workout Started"); 
+
+        isSetupMode = false;
+        isProcessing = true;
+        
+        startTrackBtn.disabled = true;
+        stopBtn.disabled = false;
+        
+        reps = 0; failBottom = 0; failTop = 0; state = 0;
+        document.getElementById('repCount').innerText = reps;
+        document.getElementById('failBottom').innerText = failBottom;
+        document.getElementById('failTop').innerText = failTop;
+        
+        processFrame();
+    });
+
+    stopBtn.addEventListener('click', () => {
+        isProcessing = false;
+        isSetupMode = true;
+        
+        startTrackBtn.disabled = false;
+        stopBtn.disabled = true;
+        
+        speak("Workout stopped");
+        drawSetupLoop(); // Go back to dragging mode
+    });
+
+    async function processFrame() {
+        if (!isProcessing) return;
+
+        const poses = await detector.estimatePoses(video);
+        
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawLines();
+
+        if (poses.length > 0) {
+            const pose = poses[0];
+            const wrist = pose.keypoints.find(k => k.name === 'right_wrist');
+
+            if (wrist && wrist.score > 0.4) {
+                // Draw a circle on the wrist
+                ctx.fillStyle = 'lime';
+                ctx.beginPath(); ctx.arc(wrist.x, wrist.y, 12, 0, 2 * Math.PI); ctx.fill();
+
+                const y = wrist.y;
+
+                // State Machine Logic
+                if (state === 0 && y > lineA) {
+                    state = 1; 
+                } 
+                else if (state === 1) {
+                    if (y > lineB) {
+                        state = 2; 
+                    } else if (y < lineA) {
+                        failBottom++; 
+                        document.getElementById('failBottom').innerText = failBottom;
+                        // NO AUDIO for failure
+                        state = 0;
+                    }
+                } 
+                else if (state === 2 && y < lineB) {
+                    state = 3; 
+                } 
+                else if (state === 3) {
+                    if (y < lineA) {
+                        reps++;
+                        document.getElementById('repCount').innerText = reps;
+                        speak(reps.toString()); // Shout the rep count
+                        state = 0; 
+                    } else if (y > lineB) {
+                        failTop++; 
+                        document.getElementById('failTop').innerText = failTop;
+                        // NO AUDIO for failure
+                        state = 2;
+                    }
+                }
+            }
+        }
+        
+        requestAnimationFrame(processFrame);
+    }
+
+    // Initialize the ML model on page load
+    initModel();
+</script>
+</body>
+</html>
